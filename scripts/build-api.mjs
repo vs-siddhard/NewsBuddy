@@ -1,11 +1,24 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { build } from 'esbuild';
 
+async function loadEsbuild() {
+  try {
+    return await import('esbuild');
+  } catch {
+    // Fallback for strict package managers (e.g. pnpm) where esbuild is nested under vite
+    const req = createRequire(import.meta.url);
+    const vitePkgPath = req.resolve('vite/package.json');
+    const viteReq = createRequire(vitePkgPath);
+    return viteReq('esbuild');
+  }
+}
+
+const esbuild = await loadEsbuild();
 const outDir = path.resolve(process.cwd(), 'api');
 fs.mkdirSync(outDir, { recursive: true });
 
-await build({
+await esbuild.build({
   entryPoints: [path.resolve(process.cwd(), 'server/vercelEntry.ts')],
   outfile: path.join(outDir, 'index.js'),
   bundle: true,

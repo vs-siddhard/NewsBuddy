@@ -482,6 +482,10 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.', code: 'NOT_FOUND' });
+  });
+
   // Centralized error middleware for malformed JSON payloads and unexpected errors
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (res.headersSent) {

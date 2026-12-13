@@ -80,15 +80,17 @@
     <main class="main-content flex flex-col">
         <!-- Topbar -->
         <header class="sticky top-0 z-40 glass border-b border-white/5 px-8 py-4 flex items-center justify-between">
-            <div class="flex items-center gap-6 overflow-hidden flex-1">
+            <div class="flex items-center gap-6 overflow-hidden flex-1 min-w-0">
                 <div class="flex items-center gap-2 text-xs font-bold text-gold shrink-0">
                     <i data-lucide="activity" class="w-4 h-4 animate-pulse"></i>
                     <span>LIVE MARKETS</span>
                 </div>
-                <div id="ticker-wrapper" class="ticker-container flex gap-8 animate-marquee whitespace-nowrap text-xs mono">
-                    <span class="ticker-item">LOADING LIVE MARKET DATA...</span>
+                <div class="overflow-hidden flex-1 min-w-0">
+                    <div id="ticker-wrapper" class="ticker-container flex gap-8 whitespace-nowrap text-xs mono">
+                        <span class="ticker-item text-secondary">LOADING LIVE MARKET DATA...</span>
+                    </div>
                 </div>
-                <div class="offline-indicator animate-pulse">Offline Mode</div>
+                <div class="offline-indicator animate-pulse shrink-0">Offline Mode</div>
             </div>
             <div class="flex items-center gap-4 ml-8">
                 <button class="md:hidden" onclick="toggleSidebar()" aria-label="Toggle navigation">

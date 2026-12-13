@@ -10,7 +10,8 @@ export function initTicker(): void {
     try {
       const data = await fetchTicker();
       if (!data.ok || !Array.isArray(data.items) || data.items.length === 0) {
-        container.innerHTML = `<span class="text-secondary px-4 font-bold">${escapeHtml(data.error || 'MARKET DATA TEMPORARILY UNAVAILABLE')}</span>`;
+        container.classList.remove('animate-marquee');
+        container.innerHTML = `<span class="text-secondary font-bold">${escapeHtml(data.error || 'MARKET DATA TEMPORARILY UNAVAILABLE')}</span>`;
         return;
       }
 
@@ -40,9 +41,11 @@ export function initTicker(): void {
         })
         .join('');
 
+      container.classList.add('animate-marquee');
       container.innerHTML = html + html;
     } catch {
-      container.innerHTML = '<span class="text-secondary px-4 font-bold">MARKET DATA TEMPORARILY UNAVAILABLE</span>';
+      container.classList.remove('animate-marquee');
+      container.innerHTML = '<span class="text-secondary font-bold">MARKET DATA TEMPORARILY UNAVAILABLE</span>';
     }
   }
 

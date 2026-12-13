@@ -1,9 +1,9 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 
 export interface StoreInfo {
-  engine: 'sqlite';
+  engine: 'sqlite' | 'memory';
   persistent: boolean;
   mode: 'file' | 'memory';
 }
@@ -16,36 +16,77 @@ export interface RateLimitResult {
   retryAfterSec: number;
 }
 
+interface SqliteStatementLike {
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+  run(...params: unknown[]): unknown;
+}
+
+interface SqliteDatabaseLike {
+  exec(sql: string): void;
+  prepare(sql: string): SqliteStatementLike;
+  close(): void;
+}
+
+type DatabaseSyncConstructor = new (location: string) => SqliteDatabaseLike;
+
+function loadSqliteConstructor(): DatabaseSyncConstructor | null {
+  try {
+    const req = createRequire(import.meta.url);
+    const builtinName = 'node:' + 'sqlite';
+    const mod = req(builtinName) as { DatabaseSync?: DatabaseSyncConstructor };
+    return typeof mod?.DatabaseSync === 'function' ? mod.DatabaseSync : null;
+  } catch {
+    return null;
+  }
+}
+
 class DurableStateStore {
-  private db: DatabaseSync;
+  private db: SqliteDatabaseLike | null = null;
   private persistent = false;
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
+  // Fallback in-memory maps used only when node:sqlite is unavailable (e.g., Node 20 serverless)
+  private memKv = new Map<string, { payload: string; expiresAt: number; updatedAt: number }>();
+  private memRates = new Map<string, { count: number; resetAt: number }>();
+  private memCounters = new Map<string, number>();
+
   constructor() {
     this.db = this.openDatabase();
-    this.initSchema();
+    if (this.db) {
+      this.initSchema();
+    }
     this.cleanupExpired();
     this.cleanupTimer = setInterval(() => this.cleanupExpired(), 5 * 60 * 1000);
     this.cleanupTimer.unref();
   }
 
-  private openDatabase(): DatabaseSync {
+  private openDatabase(): SqliteDatabaseLike | null {
+    const DatabaseSyncCtor = loadSqliteConstructor();
+    if (!DatabaseSyncCtor) {
+      this.persistent = false;
+      return null;
+    }
+
     const configured = process.env.NEWSBUDDY_DB_PATH?.trim();
     if (configured === ':memory:' || process.env.NODE_ENV === 'test') {
       this.persistent = false;
-      return new DatabaseSync(':memory:');
+      return new DatabaseSyncCtor(':memory:');
     }
 
-    const candidates = [
-      configured ? path.resolve(configured) : path.resolve(process.cwd(), 'data', 'newsbuddy.sqlite'),
-      path.join('/tmp', 'newsbuddy.sqlite'),
-    ];
+    const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+    const candidates = isServerless
+      ? [configured ? path.resolve(configured) : path.join('/tmp', 'newsbuddy.sqlite')]
+      : [
+          configured ? path.resolve(configured) : path.resolve(process.cwd(), 'data', 'newsbuddy.sqlite'),
+          path.join('/tmp', 'newsbuddy.sqlite'),
+        ];
 
     for (const candidate of candidates) {
       try {
         const dir = path.dirname(candidate);
         fs.mkdirSync(dir, { recursive: true });
-        const db = new DatabaseSync(candidate);
+        const db = new DatabaseSyncCtor(candidate);
         db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 3000;');
         this.persistent = true;
         return db;
@@ -54,11 +95,17 @@ class DurableStateStore {
       }
     }
 
-    this.persistent = false;
-    return new DatabaseSync(':memory:');
+    try {
+      this.persistent = false;
+      return new DatabaseSyncCtor(':memory:');
+    } catch {
+      this.persistent = false;
+      return null;
+    }
   }
 
   private initSchema(): void {
+    if (!this.db) return;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS kv_cache (
         namespace TEXT NOT NULL,
@@ -87,6 +134,13 @@ class DurableStateStore {
   }
 
   getInfo(): StoreInfo {
+    if (!this.db) {
+      return {
+        engine: 'memory',
+        persistent: false,
+        mode: 'memory',
+      };
+    }
     return {
       engine: 'sqlite',
       persistent: this.persistent,
@@ -95,6 +149,21 @@ class DurableStateStore {
   }
 
   getJson<T>(namespace: string, key: string): T | null {
+    if (!this.db) {
+      const composite = `${namespace}:${key}`;
+      const row = this.memKv.get(composite);
+      if (!row) return null;
+      if (Date.now() > row.expiresAt) {
+        this.memKv.delete(composite);
+        return null;
+      }
+      try {
+        return JSON.parse(row.payload) as T;
+      } catch {
+        return null;
+      }
+    }
+
     try {
       const stmt = this.db.prepare(
         'SELECT payload, expires_at FROM kv_cache WHERE namespace = ? AND cache_key = ?'
@@ -114,6 +183,19 @@ class DurableStateStore {
   }
 
   getJsonAllowStale<T>(namespace: string, key: string): { value: T; expired: boolean } | null {
+    if (!this.db) {
+      const row = this.memKv.get(`${namespace}:${key}`);
+      if (!row) return null;
+      try {
+        return {
+          value: JSON.parse(row.payload) as T,
+          expired: Date.now() > row.expiresAt,
+        };
+      } catch {
+        return null;
+      }
+    }
+
     try {
       const stmt = this.db.prepare(
         'SELECT payload, expires_at FROM kv_cache WHERE namespace = ? AND cache_key = ?'
@@ -131,11 +213,37 @@ class DurableStateStore {
   }
 
   setJson(namespace: string, key: string, value: unknown, ttlMs: number, maxNamespaceEntries = 500): void {
-    try {
-      const now = Date.now();
-      const expiresAt = now + Math.max(1000, ttlMs);
-      const serialized = JSON.stringify(value);
+    const now = Date.now();
+    const expiresAt = now + Math.max(1000, ttlMs);
 
+    if (!this.db) {
+      try {
+        const prefix = `${namespace}:`;
+        this.memKv.set(`${prefix}${key}`, {
+          payload: JSON.stringify(value),
+          expiresAt,
+          updatedAt: now,
+        });
+
+        const matching: Array<[string, number]> = [];
+        for (const [k, v] of this.memKv.entries()) {
+          if (k.startsWith(prefix)) matching.push([k, v.updatedAt]);
+        }
+        if (matching.length > maxNamespaceEntries) {
+          matching.sort((a, b) => a[1] - b[1]);
+          const excess = matching.length - maxNamespaceEntries;
+          for (let i = 0; i < excess; i++) {
+            this.memKv.delete(matching[i][0]);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+      return;
+    }
+
+    try {
+      const serialized = JSON.stringify(value);
       const upsert = this.db.prepare(`
         INSERT INTO kv_cache (namespace, cache_key, payload, expires_at, updated_at)
         VALUES (?, ?, ?, ?, ?)
@@ -164,6 +272,10 @@ class DurableStateStore {
   }
 
   deleteKey(namespace: string, key: string): void {
+    if (!this.db) {
+      this.memKv.delete(`${namespace}:${key}`);
+      return;
+    }
     try {
       const stmt = this.db.prepare('DELETE FROM kv_cache WHERE namespace = ? AND cache_key = ?');
       stmt.run(namespace, key);
@@ -173,6 +285,38 @@ class DurableStateStore {
   }
 
   consumeRateLimit(bucketKey: string, maxRequests: number, windowMs: number, now = Date.now()): RateLimitResult {
+    if (!this.db) {
+      const row = this.memRates.get(bucketKey);
+      if (!row || now >= row.resetAt) {
+        const resetAt = now + windowMs;
+        this.memRates.set(bucketKey, { count: 1, resetAt });
+        return {
+          allowed: true,
+          count: 1,
+          limit: maxRequests,
+          resetAt,
+          retryAfterSec: 0,
+        };
+      }
+      if (row.count >= maxRequests) {
+        return {
+          allowed: false,
+          count: row.count,
+          limit: maxRequests,
+          resetAt: row.resetAt,
+          retryAfterSec: Math.max(1, Math.ceil((row.resetAt - now) / 1000)),
+        };
+      }
+      row.count += 1;
+      return {
+        allowed: true,
+        count: row.count,
+        limit: maxRequests,
+        resetAt: row.resetAt,
+        retryAfterSec: 0,
+      };
+    }
+
     const selectStmt = this.db.prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ?');
     const row = selectStmt.get(bucketKey) as { count: number; reset_at: number } | undefined;
 
@@ -218,6 +362,10 @@ class DurableStateStore {
   }
 
   resetRateLimits(): void {
+    if (!this.db) {
+      this.memRates.clear();
+      return;
+    }
     try {
       this.db.exec('DELETE FROM rate_limits');
     } catch {
@@ -226,6 +374,11 @@ class DurableStateStore {
   }
 
   incrementCounter(key: string, delta = 1): number {
+    if (!this.db) {
+      const next = (this.memCounters.get(key) ?? 0) + delta;
+      this.memCounters.set(key, next);
+      return next;
+    }
     try {
       const upsert = this.db.prepare(`
         INSERT INTO telemetry_counters (counter_key, value)
@@ -242,6 +395,9 @@ class DurableStateStore {
   }
 
   getAllCounters(): Record<string, number> {
+    if (!this.db) {
+      return Object.fromEntries(this.memCounters.entries());
+    }
     try {
       const stmt = this.db.prepare('SELECT counter_key, value FROM telemetry_counters');
       const rows = stmt.all() as Array<{ counter_key: string; value: number }>;
@@ -256,6 +412,15 @@ class DurableStateStore {
   }
 
   cleanupExpired(now = Date.now()): void {
+    if (!this.db) {
+      for (const [k, v] of this.memKv.entries()) {
+        if (v.expiresAt < now - 60 * 60 * 1000) this.memKv.delete(k);
+      }
+      for (const [k, v] of this.memRates.entries()) {
+        if (v.resetAt < now) this.memRates.delete(k);
+      }
+      return;
+    }
     try {
       this.db.prepare('DELETE FROM kv_cache WHERE expires_at < ?').run(now - 60 * 60 * 1000);
       this.db.prepare('DELETE FROM rate_limits WHERE reset_at < ?').run(now);
@@ -269,6 +434,7 @@ class DurableStateStore {
       clearInterval(this.cleanupTimer);
       this.cleanupTimer = null;
     }
+    if (!this.db) return;
     try {
       this.db.close();
     } catch {

@@ -23,6 +23,7 @@ import {
   type OhlcvCandle,
 } from '../server/marketService.ts';
 import { runWalkForwardForecast } from '../server/forecastService.ts';
+import vercelHandler from '../server/vercelEntry.ts';
 import { evaluateRankingMetrics, rankRecommendedArticles } from '../server/recommendationService.ts';
 import type { NewsArticle } from '../server/newsService.ts';
 import { createApiApp } from '../server/app.ts';
@@ -293,6 +294,42 @@ test('Express 5 API validates payloads, exposes telemetry, and enforces fixed-wi
       }
     }
     assert.equal(hit429, true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Vercel serverless handler supports direct /api/* and rewritten /api/index?__path=... routes', async () => {
+  const server = http.createServer(vercelHandler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    // Direct path style
+    const directRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(directRes.status, 200);
+    const directJson = (await directRes.json()) as { status: string };
+    assert.equal(directJson.status, 'ok');
+
+    // Vercel rewrite style: /api/index?__path=health
+    const rewrittenHealth = await fetch(`${baseUrl}/api/index?__path=health`);
+    assert.equal(rewrittenHealth.status, 200);
+    const rewrittenJson = (await rewrittenHealth.json()) as { status: string };
+    assert.equal(rewrittenJson.status, 'ok');
+
+    // Multi-segment rewritten path with query parameters
+    const rewrittenCatalog = await fetch(`${baseUrl}/api/index?__path=markets/catalog`);
+    assert.equal(rewrittenCatalog.status, 200);
+    const catalogJson = (await rewrittenCatalog.json()) as { items: Array<{ symbol: string }> };
+    assert.ok(catalogJson.items.length >= 10);
+
+    // Unknown API path returns structured JSON 404
+    const notFound = await fetch(`${baseUrl}/api/index?__path=does-not-exist`);
+    assert.equal(notFound.status, 404);
+    const nfJson = (await notFound.json()) as { code: string };
+    assert.equal(nfJson.code, 'NOT_FOUND');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

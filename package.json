@@ -1,0 +1,32 @@
+{
+  "name": "newsos-ai-native-news",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node server.ts",
+    "start": "node server.ts",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "lint": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "chart.js": "^4.5.1",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "lucide": "^1.91.0",
+    "lucide-react": "^0.546.0",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}
